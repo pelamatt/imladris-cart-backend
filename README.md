@@ -1,64 +1,12 @@
-# Softr × Airtable × Stripe — Cart Backend (Deploy on Render/Vercel)
-This is the Node/Express backend that powers your Softr cart + Stripe checkout.
+# Imladris Archives checkout server
 
-## Endpoints
-- `POST /api/cart/price` — returns trusted totals (subtotal, shipping, total)
-- `POST /api/checkout/create` — creates a Stripe Checkout Session and places hold on items
-- `POST /api/stripe/webhook` — Stripe webhook receiver (set this URL in the Stripe dashboard)
-- `GET  /api/health` — health check
+This is the small server behind the cart at imladrisarchives.com. It runs on Render.
 
-## Required environment variables
-```
-STRIPE_SECRET_KEY=sk_test_...
-STRIPE_WEBHOOK_SECRET=whsec_...           # add after creating the webhook endpoint
-AIRTABLE_API_KEY=pat_...
-AIRTABLE_BASE_ID=appXXXXXXXXXXXXXX
-AIRTABLE_PRODUCTS_TABLE=Products
-AIRTABLE_ORDERS_TABLE=Orders
-AIRTABLE_ORDER_ITEMS_TABLE=OrderItems
-AIRTABLE_SHIPPING_TABLE=ShippingRates
-SITE_URL=https://imladrisarchives.com
-HOLD_MINUTES=30
-```
+- It works out prices, shipping and insurance from Airtable. It never trusts a price sent by a browser.
+- It holds a piece for 35 minutes while someone pays, and lets it go if they don't.
+- It takes payment through PayPal and marks the piece sold once the money's in.
+- It lets people look up an order, or sign in with a code sent to their email.
 
-## Quick start locally
-```
-npm install
-# put env vars above in a .env or export them in your shell
-node server.js
-# health check
-curl http://localhost:8787/api/health
-```
+The settings live in Render under Environment. They're listed at the top of `server.js`. Never put a key or a password in this repo, because anyone can read it.
 
-For webhooks locally:
-```
-stripe login
-stripe listen --forward-to http://localhost:8787/api/stripe/webhook
-# copy the printed whsec_... into STRIPE_WEBHOOK_SECRET and restart node
-```
-
-## Deploy to Render (recommended quick host)
-1. Push these files to a new GitHub repo.
-2. In Render → New → Web Service → connect repo.
-3. Build: `npm install` — Start: `node server.js`
-4. Add the environment variables above (leave STRIPE_WEBHOOK_SECRET blank for now).
-5. Deploy. Note the assigned URL, e.g. `https://ia-cart.onrender.com`.
-6. In Stripe Dashboard → Developers → Webhooks → + Add destination:
-   - Endpoint URL: `https://ia-cart.onrender.com/api/stripe/webhook`
-   - Events: `checkout.session.completed`, `checkout.session.expired`, `checkout.session.async_payment_failed` (optional `payment_intent.payment_failed`)
-   - Save, reveal the Signing secret (`whsec_...`).
-7. Paste the `whsec_...` into Render env as STRIPE_WEBHOOK_SECRET and redeploy.
-8. Test `Send test event` from Stripe (expect HTTP 200).
-
-## CORS
-If your frontend runs at `https://imladrisarchives.com`, restrict CORS:
-Edit `server.js` line with `cors({ origin: true })` to:
-```
-app.use(cors({ origin: ['https://imladrisarchives.com'] }));
-```
-
-## Softr front-end
-Set `API_BASE` in your cart.js to your backend base:
-```
-const API_BASE = 'https://ia-cart.onrender.com/api'
-```
+To check it's running, open `/api/health`.

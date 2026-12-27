@@ -262,7 +262,9 @@ function stripe(env) {
       const line = (name, amount) => ({ quantity: 1, price_data: { currency: 'usd', unit_amount: amount, product_data: { name } } });
       const r = await call('POST', '/v1/checkout/sessions', {
         mode: 'payment', customer_email: email, client_reference_id: order,
-        allowed_payment_method_types: ['card', 'link'], // the ones that cost 2.9% + 30 cents, not the pay-later ones at 6%
+        // Cards, Apple Pay and Google Pay, which all cost 2.9% + 30 cents. Link's left out because it adds pay-later and bank choices of its own.
+        allowed_payment_method_types: ['card'], wallet_options: { link: { display: 'never' } },
+        branding_settings: { display_name: 'Imladris Archives', background_color: '#a9bfae', button_color: '#000000', border_style: 'rectangular', font_family: 'lora' }, // the cart page's colors
         adaptive_pricing: { enabled: false }, // everyone pays in US dollars
         line_items: [...items.map((i) => line(i.name.slice(0, 200), i.price)), ...(shipping ? [line('Shipping and insurance', shipping)] : [])],
         payment_intent_data: {

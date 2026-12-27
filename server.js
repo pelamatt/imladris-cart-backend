@@ -11,7 +11,8 @@
 //   AIRTABLE_EMAILS_TABLE   "Emails" turns the store's emails on (order confirmations, tracking, sign-in codes). Each email
 //                       becomes a row in that table, and the Airtable automation "Store emails" sends it. Leave this out to turn them off
 //   SHOP_EMAIL          gets a copy when something sells
-//   PAYMENT_PROVIDER    "stripe" to use Stripe instead (needs STRIPE_SECRET_KEY)
+//   PAYMENT_PROVIDER    "stripe" to use Stripe instead of PayPal (needs STRIPE_KEY, the secret key from the store's Stripe account).
+//                       Keep the PayPal settings, so an order someone started there can still finish
 //   EXTRA_ORIGINS       other addresses the store may run on, like the private preview, split by commas
 
 import express from 'express';
@@ -225,36 +226,76 @@ function stripe(env) {
     }
     return out;
   };
+  // The version is spelled out so a change on Stripe's side can't change how this works.
   async function call(method, path, body, id) {
     const res = await fetch(root + path, {
       method,
-      headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`, 'Content-Type': 'application/x-www-form-urlencoded', ...(id && { 'Idempotency-Key': id }) },
+      headers: { Authorization: `Bearer ${env.STRIPE_KEY}`, 'Stripe-Version': '2026-12-16.endive', 'Content-Type': 'application/x-www-form-urlencoded', ...(id && { 'Idempotency-Key': id }) },
       body: body && flat(body).toString(),
       signal: AbortSignal.timeout(25000),
     });
-    const d = await res.json();
-    if (!res.ok) throw new Error(`Stripe ${res.status}: ${d?.error?.message}`);
-    return d;
+    const d = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, d, why: `${res.status} ${d?.error?.message || ''}` };
   }
-  const read = (s) =>
-    s.payment_status === 'paid' ? { state: 'paid', amount: s.amount_total, ref: s.payment_intent }
-      : s.status === 'complete' ? { state: 'pending', amount: s.amount_total, ref: s.payment_intent }
-        : s.status === 'expired' ? { state: 'dead' } : { state: 'open', url: s.url };
+  const page = (id) => `/v1/checkout/sessions/${encodeURIComponent(id)}`;
+  async function status(id) {
+    const r = await call('GET', `${page(id)}?expand%5B%5D=payment_intent`);
+    if (r.status === 404) return { state: 'dead' };
+    if (!r.ok) throw new Error(`Stripe lookup failed: ${r.why}`);
+    const { status: at, url, payment_intent: p } = r.d;
+    if (at === 'open') return { state: 'open', url };
+    const state = (at === 'complete' && { requires_capture: 'approved', succeeded: 'paid', processing: 'pending' }[p?.status]) || 'dead';
+    return { state, amount: p?.amount_received, ref: p?.id };
+  }
   return {
     name: 'stripe',
+    status,
+    // Tells Stripe where to report payments, so a sale still goes through if the buyer closes the tab.
+    async listen(url) {
+      const r = await call('GET', '/v1/webhook_endpoints?limit=100');
+      if (!r.ok) throw new Error(`Couldn't read Stripe webhooks: ${r.why}`);
+      if (r.d.data.some((w) => w.url === url && w.status === 'enabled')) return;
+      const m = await call('POST', '/v1/webhook_endpoints', { url, enabled_events: ['checkout.session.completed'] });
+      if (!m.ok) throw new Error(`Couldn't set up the Stripe webhook: ${m.why}`);
+    },
     async start({ order, number, items, shipping, email, to, returnUrl, cancelUrl }) {
       const line = (name, amount) => ({ quantity: 1, price_data: { currency: 'usd', unit_amount: amount, product_data: { name } } });
-      const s = await call('POST', '/v1/checkout/sessions', {
+      const r = await call('POST', '/v1/checkout/sessions', {
         mode: 'payment', customer_email: email, client_reference_id: order,
+        allowed_payment_method_types: ['card', 'link'], // the ones that cost 2.9% + 30 cents, not the pay-later ones at 6%
+        adaptive_pricing: { enabled: false }, // everyone pays in US dollars
         line_items: [...items.map((i) => line(i.name.slice(0, 200), i.price)), ...(shipping ? [line('Shipping and insurance', shipping)] : [])],
-        payment_intent_data: { description: `Imladris Archives order ${number}`, shipping: { name: to.name, address: { line1: to.line1, line2: to.line2, city: to.city, state: to.state, postal_code: to.postal, country: to.country } } },
-        metadata: { store: 'imladris', order }, expires_at: Math.floor(Date.now() / 1000) + 31 * 60,
+        payment_intent_data: {
+          capture_method: 'manual', // only holds the money at first. capture() takes it once we know the posters are still here
+          description: `Imladris Archives order ${number}`, metadata: { store: 'imladris', order, number },
+          shipping: { name: to.name, address: { line1: to.line1, line2: to.line2, city: to.city, state: to.state, postal_code: to.postal, country: to.country } },
+        },
+        expires_at: Math.floor(Date.now() / 1000) + 31 * 60, // Stripe's shortest is 30 minutes. We hold the posters for 35
         success_url: returnUrl, cancel_url: cancelUrl,
       }, `new-${order}`);
-      return { id: s.id, url: s.url };
+      if (!r.ok) throw new Error(`Stripe wouldn't start the payment: ${r.why}`);
+      return { id: r.d.id, url: r.d.url };
     },
-    status: async (id) => read(await call('GET', `/v1/checkout/sessions/${encodeURIComponent(id)}`)),
-    async capture(id) { return this.status(id); },
+    async capture(id) {
+      const { ref } = await status(id);
+      const r = await call('POST', `/v1/payment_intents/${ref}/capture`, {});
+      if (r.ok && r.d.status === 'succeeded') return { state: 'paid', amount: r.d.amount_received, ref };
+      const now = await status(id);
+      if (now.state === 'approved') throw new Error(`Stripe wouldn't take the payment: ${r.why}`);
+      return now;
+    },
+    // Lets go of the money when a poster turns out to be gone, so the buyer's never charged.
+    async drop(id) {
+      const { state, ref } = await status(id);
+      if (state !== 'approved') return;
+      const r = await call('POST', `/v1/payment_intents/${ref}/cancel`, {});
+      if (!r.ok) throw new Error(`Stripe wouldn't let go of the payment: ${r.why}`);
+    },
+    // Closes a payment page that's still open, so nobody can pay for a poster after it's back on the shelf.
+    async close(id) {
+      const r = await call('POST', `${page(id)}/expire`, {});
+      return r.ok ? { state: 'dead' } : status(id);
+    },
   };
 }
 
@@ -267,8 +308,9 @@ export function createStore(env = process.env) {
     products: env.AIRTABLE_PRODUCTS_TABLE || 'Products', orders: env.AIRTABLE_ORDERS_TABLE || 'Orders',
     items: env.AIRTABLE_ORDER_ITEMS_TABLE || 'OrderItems', options: 'Shipping Options', emails: env.AIRTABLE_EMAILS_TABLE,
   };
-  const pay = env.PAYMENT_PROVIDER === 'stripe' && env.STRIPE_SECRET_KEY ? stripe(env)
-    : env.PAYPAL_CLIENT_ID && env.PAYPAL_SECRET ? paypal(env) : null;
+  const S = env.STRIPE_KEY ? stripe(env) : null, P = env.PAYPAL_CLIENT_ID && env.PAYPAL_SECRET ? paypal(env) : null;
+  const pay = env.PAYMENT_PROVIDER === 'stripe' && S ? S : P;
+  const payOf = (o) => (/^cs_/.test(o.fields.PaymentId) ? S : o.fields.PaymentId ? P : null); // whoever started that order finishes it
   const canEmail = !!T.emails;
 
   // One thing at a time, so two people can't grab the same poster.
@@ -376,7 +418,7 @@ export function createStore(env = process.env) {
     } catch (e) { console.error('Email failed:', e.message); return false; }
   }
 
-  // "from" is the store address the shopper is on, so PayPal sends them back to the same one (their cart lives there).
+  // "from" is the store address the shopper is on, so the payment page sends them back to the same one (their cart lives there).
   async function start({ items, customer, expected, previous }, from = '') {
     if (!pay) throw new Oops('payments_off', 503);
     const to = address(customer);
@@ -421,18 +463,20 @@ export function createStore(env = process.env) {
   async function settle(o) {
     const f = o.fields;
     if (!['Created', 'Hold', 'Expired'].includes(f.Status)) return view(o);
-    if (!f.PaymentId || !pay) return view(o);
-    let p = await pay.status(f.PaymentId);
+    const by = payOf(o);
+    if (!by) return view(o);
+    let p = await by.status(f.PaymentId);
     if (p.state === 'approved') {
       const until = Date.parse(f.HoldUntil || '');
       const list = await products(orderIds(o));
       const ok = list.length === orderIds(o).length && list.every((x) => free(x) || (x.status === 'On Hold' && x.hold === until));
       if (!ok) {
+        await by.drop?.(f.PaymentId);
         await release(o);
         await db.update(T.orders, [{ id: o.id, fields: { Status: 'Canceled' } }]);
         return { ...view(o), stage: 'canceled', reason: 'sold' };
       }
-      p = await pay.capture(f.PaymentId, o.id);
+      p = await by.capture(f.PaymentId, o.id);
     }
     if (p.state === 'declined') return { ...view(o), stage: 'declined', url: p.url };
     if (p.state === 'pending') {
@@ -462,14 +506,22 @@ export function createStore(env = process.env) {
   const cancel = (token) => oneAtATime(async () => {
     const o = await byToken(token);
     if (o.fields.Status !== 'Created') return view(o);
-    if (o.fields.PaymentId && pay) {
-      const p = await pay.status(o.fields.PaymentId);
-      if (['approved', 'paid', 'pending'].includes(p.state)) return settle(o);
-    }
+    if (await paidFor(o)) return settle(o);
     await release(o);
     await db.update(T.orders, [{ id: o.id, fields: { Status: 'Expired' } }]);
     return { ...view(o), stage: 'expired' };
   });
+  // True if they've paid. If they haven't, this also closes the payment page, so it's safe to put the posters back.
+  async function paidFor(o) {
+    const by = payOf(o), id = o.fields.PaymentId;
+    if (!by) return false;
+    let p = await by.status(id);
+    if (p.state === 'open' && by.close) {
+      p = await by.close(id);
+      if (p.state === 'open') throw new Error("The payment page wouldn't close"); // keep holding the posters and try again later
+    }
+    return ['approved', 'paid', 'pending'].includes(p.state);
+  }
 
   // Finishes payments people walked away from, and puts posters back when a hold runs out.
   let sweptAt = 0;
@@ -480,7 +532,8 @@ export function createStore(env = process.env) {
       const old = await db.find(T.orders, `AND(OR({Status}='Created',{Status}='Hold'),{Token}!='',{HoldUntil}!='',IS_BEFORE({HoldUntil},NOW()))`);
       for (const o of old) {
         try {
-          const v = await settle(o);
+          let v = await settle(o);
+          if (v.stage === 'unpaid' && await paidFor(o)) v = await settle(o);
           if (['unpaid', 'pending', 'declined'].includes(v.stage)) {
             await release(o);
             await db.update(T.orders, [{ id: o.id, fields: { Status: 'Expired' } }]);
@@ -554,7 +607,7 @@ export function createStore(env = process.env) {
     return { email: mail, orders: rows.map(view).sort((a, b) => (a.placed < b.placed ? 1 : -1)) };
   }
 
-  return { site, pay, canEmail, quote, start, finish, cancel, sweep, nudge, track, login, verify, mine };
+  return { site, pay, pays: [S, P].filter(Boolean), canEmail, quote, start, finish, cancel, sweep, nudge, track, login, verify, mine };
 }
 
 // ---------- web server ----------
@@ -624,6 +677,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   const store = createStore();
   createApp(process.env, store).listen(process.env.PORT || 8787, () => console.log('Checkout server is up. Payments:', store.pay?.name || 'off'));
   store.sweep(true).catch((e) => console.error('Sweep:', e.message));
-  if (process.env.RENDER_EXTERNAL_URL) store.pay?.listen?.(`${process.env.RENDER_EXTERNAL_URL}/api/paypal/webhook`).catch((e) => console.error(e.message));
+  if (process.env.RENDER_EXTERNAL_URL) for (const p of store.pays) p.listen(`${process.env.RENDER_EXTERNAL_URL}/api/${p.name}/webhook`).catch((e) => console.error(e.message));
   setInterval(() => store.sweep(true).catch((e) => console.error('Sweep:', e.message)), 5 * 60000).unref();
 }

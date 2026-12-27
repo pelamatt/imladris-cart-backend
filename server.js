@@ -3,7 +3,7 @@
 //
 // Settings (Render > Environment):
 //   AIRTABLE_API_KEY, AIRTABLE_BASE_ID            already set
-//   PAYPAL_CLIENT_ID, PAYPAL_SECRET               from your PayPal business account
+//   PAYPAL_CLIENT_ID, PAYPAL_SECRET               from your PayPal business account. They turn on the "Pay with PayPal" button
 //   PAYPAL_ENV                                    "live" or "sandbox" (for testing)
 //   SITE_URL                                      https://www.imladrisarchives.com
 // Optional:
@@ -11,8 +11,7 @@
 //   AIRTABLE_EMAILS_TABLE   "Emails" turns the store's emails on (order confirmations, tracking, sign-in codes). Each email
 //                       becomes a row in that table, and the Airtable automation "Store emails" sends it. Leave this out to turn them off
 //   SHOP_EMAIL          gets a copy when something sells
-//   PAYMENT_PROVIDER    "stripe" to use Stripe instead of PayPal (needs STRIPE_KEY, the secret key from the store's Stripe account).
-//                       Keep the PayPal settings, so an order someone started there can still finish
+//   STRIPE_KEY          the secret key from the store's Stripe account. Turns on the "Pay with card" button
 //   EXTRA_ORIGINS       other addresses the store may run on, like the private preview, split by commas
 
 import express from 'express';
@@ -311,7 +310,7 @@ export function createStore(env = process.env) {
     items: env.AIRTABLE_ORDER_ITEMS_TABLE || 'OrderItems', options: 'Shipping Options', emails: env.AIRTABLE_EMAILS_TABLE,
   };
   const S = env.STRIPE_KEY ? stripe(env) : null, P = env.PAYPAL_CLIENT_ID && env.PAYPAL_SECRET ? paypal(env) : null;
-  const pay = env.PAYMENT_PROVIDER === 'stripe' && S ? S : P;
+  const ways = [S, P].filter(Boolean), pay = ways[0] || null; // buyers pick one in the cart. Card comes first
   const payOf = (o) => (/^cs_/.test(o.fields.PaymentId) ? S : o.fields.PaymentId ? P : null); // whoever started that order finishes it
   const canEmail = !!T.emails;
 
@@ -421,8 +420,9 @@ export function createStore(env = process.env) {
   }
 
   // "from" is the store address the shopper is on, so the payment page sends them back to the same one (their cart lives there).
-  async function start({ items, customer, expected, previous }, from = '') {
-    if (!pay) throw new Oops('payments_off', 503);
+  async function start({ items, customer, expected, previous, using }, from = '') {
+    const by = using ? ways.find((p) => p.name === using) : pay;
+    if (!by) throw new Oops('payments_off', 503);
     const to = address(customer);
     if (previous) {
       const was = await cancel(previous).catch(() => null);
@@ -445,7 +445,7 @@ export function createStore(env = process.env) {
       }]);
       try {
         await hold(q.list, until);
-        const p = await pay.start({
+        const p = await by.start({
           order: order.id, number, items: q.list, shipping, total: q.total, email: to.email, to,
           returnUrl: `${from || site}/order-complete?o=${token}`, cancelUrl: `${from || site}/cart?canceled=${token}`,
         });
@@ -609,7 +609,7 @@ export function createStore(env = process.env) {
     return { email: mail, orders: rows.map(view).sort((a, b) => (a.placed < b.placed ? 1 : -1)) };
   }
 
-  return { site, pay, pays: [S, P].filter(Boolean), canEmail, quote, start, finish, cancel, sweep, nudge, track, login, verify, mine };
+  return { site, pay, ways, canEmail, quote, start, finish, cancel, sweep, nudge, track, login, verify, mine };
 }
 
 // ---------- web server ----------
@@ -650,7 +650,7 @@ export function createApp(env = process.env, store = createStore(env)) {
   };
 
   app.get('/api/health', (_q, res) => {
-    res.json({ ok: true, payments: store.pay?.name || 'off', login: store.canEmail });
+    res.json({ ok: true, payments: store.pay?.name || 'off', ways: store.ways.map((p) => p.name), login: store.canEmail });
     store.sweep().catch((e) => console.error('Sweep:', e.message));
   });
   app.post('/api/cart/quote', limit('quote', 60), go(async ({ body }) => { const q = await store.quote(body.items || [], String(body.country || 'US')); return { subtotal: q.subtotal, shipping: q.shipping, insurance: q.insurance, total: q.total }; }));
@@ -677,8 +677,8 @@ export function createApp(env = process.env, store = createStore(env)) {
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   const store = createStore();
-  createApp(process.env, store).listen(process.env.PORT || 8787, () => console.log('Checkout server is up. Payments:', store.pay?.name || 'off'));
+  createApp(process.env, store).listen(process.env.PORT || 8787, () => console.log('Checkout server is up. Payments:', store.ways.map((p) => p.name).join(' and ') || 'off'));
   store.sweep(true).catch((e) => console.error('Sweep:', e.message));
-  if (process.env.RENDER_EXTERNAL_URL) for (const p of store.pays) p.listen(`${process.env.RENDER_EXTERNAL_URL}/api/${p.name}/webhook`).catch((e) => console.error(e.message));
+  if (process.env.RENDER_EXTERNAL_URL) for (const p of store.ways) p.listen(`${process.env.RENDER_EXTERNAL_URL}/api/${p.name}/webhook`).catch((e) => console.error(e.message));
   setInterval(() => store.sweep(true).catch((e) => console.error('Sweep:', e.message)), 5 * 60000).unref();
 }

@@ -8,8 +8,8 @@
 //   SITE_URL                                      https://www.imladrisarchives.com
 // Optional:
 //   SESSION_SECRET      any long random text; signs the "sign in" codes
-//   EMAIL_WEBHOOK_URL   where to post emails (sign-in codes, order confirmations)
-//   EMAIL_WEBHOOK_KEY   password sent along with each email
+//   AIRTABLE_EMAILS_TABLE   "Emails" turns the store's emails on (order confirmations, tracking, sign-in codes). Each email
+//                       becomes a row in that table, and the Airtable automation "Store emails" sends it. Leave this out to turn them off
 //   SHOP_EMAIL          gets a copy when something sells
 //   PAYMENT_PROVIDER    "stripe" to use Stripe instead (needs STRIPE_SECRET_KEY)
 //   EXTRA_ORIGINS       other addresses the store may run on, like the private preview, split by commas
@@ -265,11 +265,11 @@ export function createStore(env = process.env) {
   const secret = env.SESSION_SECRET || crypto.createHash('sha256').update(`imladris:${env.AIRTABLE_API_KEY || ''}`).digest('hex');
   const T = {
     products: env.AIRTABLE_PRODUCTS_TABLE || 'Products', orders: env.AIRTABLE_ORDERS_TABLE || 'Orders',
-    items: env.AIRTABLE_ORDER_ITEMS_TABLE || 'OrderItems', options: 'Shipping Options',
+    items: env.AIRTABLE_ORDER_ITEMS_TABLE || 'OrderItems', options: 'Shipping Options', emails: env.AIRTABLE_EMAILS_TABLE,
   };
   const pay = env.PAYMENT_PROVIDER === 'stripe' && env.STRIPE_SECRET_KEY ? stripe(env)
     : env.PAYPAL_CLIENT_ID && env.PAYPAL_SECRET ? paypal(env) : null;
-  const canEmail = !!env.EMAIL_WEBHOOK_URL;
+  const canEmail = !!T.emails;
 
   // One thing at a time, so two people can't grab the same poster.
   let chain = Promise.resolve();
@@ -357,17 +357,13 @@ export function createStore(env = process.env) {
     };
   }
 
-  const safe = (t) => String(t).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  // Blank lines start a new paragraph. Links become clickable.
-  const toHtml = (lines) => lines.join('\n').split('\n\n').map((p) => `<p>${safe(p).replace(/https:\/\/[^\s<&]+/g, (u) => `<a href="${u}">${u}</a>`).replace(/\n/g, '<br>')}</p>`).join('');
+  const forEmail = (items) => items.map((i) => i.replace(/ \| (\$[\d.]+)$/, ', $1'));
+  // Airtable's email step reads Markdown, so every line gets a blank line after it, and marks that would change the look (like stars in a poster's name) are dropped.
   async function email(to, subject, lines) {
     if (!canEmail || !to) return false;
     try {
-      const res = await fetch(env.EMAIL_WEBHOOK_URL, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: env.EMAIL_WEBHOOK_KEY || '', to, subject, text: lines.join('\n'), html: toHtml(lines) }), signal: AbortSignal.timeout(15000),
-      });
-      return res.ok;
+      await db.create(T.emails, [{ Subject: subject, To: to, Message: lines.filter(Boolean).join('\n\n').replace(/[*`[\]\\]+/g, ' '), Status: 'To send', Written: new Date().toISOString() }]);
+      return true;
     } catch (e) { console.error('Email failed:', e.message); return false; }
   }
 
@@ -448,7 +444,7 @@ export function createStore(env = process.env) {
     await db.update(T.products, list.map((x) => ({ id: x.id, fields: { Status: 'Sold', Quantity: 0, HoldUntil: null, 'Sold for': x.price / 100 } })));
     if (!f.OrderItems?.length) await db.create(T.items, list.map((x) => ({ Name: x.name, Price: x.price, Qty: 1, Order: [o.id], Product: [x.id] })));
     const v = view(o);
-    const lines = [...v.items, '', `Total paid: $${dollars(v.total)}`, `Shipping to: ${v.to}`];
+    const lines = [...forEmail(v.items), '', `Total paid: $${dollars(v.total)}`, `Shipping to: ${v.to}`];
     await email(f.Email, `We got your order ${v.number}`, [`Thanks for your order! We'll pack it up and send you tracking when it ships, usually in 5 to 7 days.`, '', `Order ${v.number}`, ...lines, '', `Check on it any time: ${site}/my-orders`, `Questions? ${site}/contact-us`]);
     await email(env.SHOP_EMAIL, `You sold something: ${v.number}`, [`${f.ShippingName} just bought from the shop.`, '', ...lines, '', `Their email: ${f.Email}`]);
     return v;
@@ -492,11 +488,11 @@ export function createStore(env = process.env) {
   async function shipped() {
     const list = await db.find(T.orders, `AND({Status}='Paid',{Token}!='',{TrackingNumber}!='',{Carrier}!='')`);
     for (const o of list) {
-      const today = new Date().toISOString().slice(0, 10), when = o.fields.ShippedDate || today;
+      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }), when = o.fields.ShippedDate || today; // Matt's date, not London's
       o.fields = { ...o.fields, Status: 'Fulfilled', ShippedDate: when };
       await db.update(T.orders, [{ id: o.id, fields: { Status: 'Fulfilled', ShippedDate: when } }]);
       const v = view(o), by = v.carrier === 'Other' ? '' : ` with ${v.carrier}`;
-      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Your order shipped${by}. The tracking number is ${v.tracking}.`, ...(v.trackUrl ? [v.trackUrl] : []), '', ...v.items, '', `See the order: ${site}/my-orders`, `Questions? ${site}/contact-us`]);
+      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Your order shipped${by}. The tracking number is ${v.tracking}.`, ...(v.trackUrl ? [v.trackUrl] : []), '', ...forEmail(v.items), '', `See the order: ${site}/my-orders`, `Questions? ${site}/contact-us`]);
     }
   }
 

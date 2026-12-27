@@ -357,13 +357,16 @@ export function createStore(env = process.env) {
     };
   }
 
-  // Emails are written in Markdown, which Airtable's email step turns into a tidy layout. md() keeps names and addresses as plain text.
-  const md = (t) => String(t ?? '').replace(/[\\`*_[\]<>#|~]/g, '\\$&');
+  // Emails are written in Markdown, which Airtable's email step turns into a tidy layout. In there every new line starts a new
+  // paragraph, so lines that belong together are split with <br>. md() keeps names and addresses as plain text, so a star or
+  // bracket in one can't change the layout or add a link.
+  const BR = '<br>';
+  const md = (t) => String(t ?? '').replace(/[*~<>\\`]+/g, ' ').replace(/\[/g, '(').replace(/\]/g, ')').replace(/ {2,}/g, ' ').trim().replace(/_/g, '\\_');
   const money = (v) => [
     ...v.items.map((i) => md(i.replace(/ \| (\$[\d.]+)$/, ', $1'))),
     ...(v.shipping ? [`${v.total - v.shipping > 10000 ? 'Shipping and insurance' : 'Shipping'}, $${dollars(v.shipping)}`] : []),
     `**Total paid: $${dollars(v.total)}**`,
-  ].join('<br>');
+  ].join(BR);
   const links = `[See your order](${site}/my-orders) or [ask us a question](${site}/contact-us)`;
   async function email(to, subject, parts) {
     if (!canEmail || !to) return false;
@@ -452,7 +455,7 @@ export function createStore(env = process.env) {
     const v = view(o);
     await email(f.Email, `We got your order ${v.number}`, ["Thanks for your order! We'll pack it up and send you tracking when it ships, usually in 5 to 7 days.", `**Order ${v.number}**`, money(v), `Shipping to: ${md(v.to)}`, links]);
     const place = [f.ShippingName, f.ShippingLine1, f.ShippingLine2, [f.ShippingCity, [f.ShippingState, f.ShippingPostal].filter(Boolean).join(' ')].filter(Boolean).join(', '), f.ShippingCountry, f.ShippingPhone];
-    await email(env.SHOP_EMAIL, `You sold something: ${v.number}`, [`**${md(f.ShippingName)}** just bought from the shop.`, money(v), `**Ship it to**<br>${place.filter(Boolean).map(md).join('<br>')}`, `Their email: ${md(f.Email)}`, "When it's on its way, add the carrier and tracking number to this order in Airtable (the Orders tab). The buyer gets an email with the tracking."]);
+    await email(env.SHOP_EMAIL, `You sold something: ${v.number}`, [`**${md(f.ShippingName)}** just bought from the shop.`, money(v), ['**Ship it to**', ...place.filter(Boolean).map(md)].join(BR), `Their email: ${md(f.Email)}`, "When it's on its way, add the carrier and tracking number to this order in Airtable (the Orders tab). The buyer gets an email with the tracking."]);
     return v;
   }
 
@@ -498,7 +501,7 @@ export function createStore(env = process.env) {
       o.fields = { ...o.fields, Status: 'Fulfilled', ShippedDate: when };
       await db.update(T.orders, [{ id: o.id, fields: { Status: 'Fulfilled', ShippedDate: when } }]);
       const v = view(o), by = v.carrier === 'Other' ? '' : ` with ${v.carrier}`;
-      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Good news, your order shipped${by}.`, `**Tracking number:** ${v.trackUrl ? `[${md(v.tracking)}](${v.trackUrl})` : md(v.tracking)}`, `**Order ${v.number}**<br>${v.items.map((x) => md(x.replace(/ \| \$[\d.]+$/, ''))).join('<br>')}`, links]);
+      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Good news, your order shipped${by}.`, `**Tracking number:** ${v.trackUrl ? `[${md(v.tracking)}](${v.trackUrl})` : md(v.tracking)}`, [`**Order ${v.number}**`, ...v.items.map((x) => md(x.replace(/ \| \$[\d.]+$/, '')))].join(BR), links]);
     }
   }
 

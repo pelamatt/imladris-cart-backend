@@ -357,12 +357,18 @@ export function createStore(env = process.env) {
     };
   }
 
-  const forEmail = (items) => items.map((i) => i.replace(/ \| (\$[\d.]+)$/, ', $1'));
-  // Airtable's email step reads Markdown, so every line gets a blank line after it, and marks that would change the look (like stars in a poster's name) are dropped.
-  async function email(to, subject, lines) {
+  // Emails are written in Markdown, which Airtable's email step turns into a tidy layout. md() keeps names and addresses as plain text.
+  const md = (t) => String(t ?? '').replace(/[\\`*_[\]<>#|~]/g, '\\$&');
+  const money = (v) => [
+    ...v.items.map((i) => md(i.replace(/ \| (\$[\d.]+)$/, ', $1'))),
+    ...(v.shipping ? [`${v.total - v.shipping > 10000 ? 'Shipping and insurance' : 'Shipping'}, $${dollars(v.shipping)}`] : []),
+    `**Total paid: $${dollars(v.total)}**`,
+  ].join('<br>');
+  const links = `[See your order](${site}/my-orders) or [ask us a question](${site}/contact-us)`;
+  async function email(to, subject, parts) {
     if (!canEmail || !to) return false;
     try {
-      await db.create(T.emails, [{ Subject: subject, To: to, Message: lines.filter(Boolean).join('\n\n').replace(/[*`[\]\\]+/g, ' '), Status: 'To send', Written: new Date().toISOString() }]);
+      await db.create(T.emails, [{ Subject: subject, To: to, Message: parts.filter(Boolean).join('\n\n'), Status: 'To send', Written: new Date().toISOString() }]);
       return true;
     } catch (e) { console.error('Email failed:', e.message); return false; }
   }
@@ -444,9 +450,9 @@ export function createStore(env = process.env) {
     await db.update(T.products, list.map((x) => ({ id: x.id, fields: { Status: 'Sold', Quantity: 0, HoldUntil: null, 'Sold for': x.price / 100 } })));
     if (!f.OrderItems?.length) await db.create(T.items, list.map((x) => ({ Name: x.name, Price: x.price, Qty: 1, Order: [o.id], Product: [x.id] })));
     const v = view(o);
-    const lines = [...forEmail(v.items), '', `Total paid: $${dollars(v.total)}`, `Shipping to: ${v.to}`];
-    await email(f.Email, `We got your order ${v.number}`, [`Thanks for your order! We'll pack it up and send you tracking when it ships, usually in 5 to 7 days.`, '', `Order ${v.number}`, ...lines, '', `Check on it any time: ${site}/my-orders`, `Questions? ${site}/contact-us`]);
-    await email(env.SHOP_EMAIL, `You sold something: ${v.number}`, [`${f.ShippingName} just bought from the shop.`, '', ...lines, '', `Their email: ${f.Email}`]);
+    await email(f.Email, `We got your order ${v.number}`, ["Thanks for your order! We'll pack it up and send you tracking when it ships, usually in 5 to 7 days.", `**Order ${v.number}**`, money(v), `Shipping to: ${md(v.to)}`, links]);
+    const place = [f.ShippingName, f.ShippingLine1, f.ShippingLine2, [f.ShippingCity, [f.ShippingState, f.ShippingPostal].filter(Boolean).join(' ')].filter(Boolean).join(', '), f.ShippingCountry, f.ShippingPhone];
+    await email(env.SHOP_EMAIL, `You sold something: ${v.number}`, [`**${md(f.ShippingName)}** just bought from the shop.`, money(v), `**Ship it to**<br>${place.filter(Boolean).map(md).join('<br>')}`, `Their email: ${md(f.Email)}`, "When it's on its way, add the carrier and tracking number to this order in Airtable (the Orders tab). The buyer gets an email with the tracking."]);
     return v;
   }
 
@@ -492,7 +498,7 @@ export function createStore(env = process.env) {
       o.fields = { ...o.fields, Status: 'Fulfilled', ShippedDate: when };
       await db.update(T.orders, [{ id: o.id, fields: { Status: 'Fulfilled', ShippedDate: when } }]);
       const v = view(o), by = v.carrier === 'Other' ? '' : ` with ${v.carrier}`;
-      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Your order shipped${by}. The tracking number is ${v.tracking}.`, ...(v.trackUrl ? [v.trackUrl] : []), '', ...forEmail(v.items), '', `See the order: ${site}/my-orders`, `Questions? ${site}/contact-us`]);
+      await email(o.fields.Email, `Your order ${v.number} is on its way`, [`Good news, your order shipped${by}.`, `**Tracking number:** ${v.trackUrl ? `[${md(v.tracking)}](${v.trackUrl})` : md(v.tracking)}`, `**Order ${v.number}**<br>${v.items.map((x) => md(x.replace(/ \| \$[\d.]+$/, ''))).join('<br>')}`, links]);
     }
   }
 
@@ -520,7 +526,7 @@ export function createStore(env = process.env) {
     mail = String(mail || '').trim().toLowerCase();
     if (!canEmail) throw new Oops('login_off', 503);
     if (!EMAIL.test(mail)) throw new Oops('missing', 422, { fields: ['email'] });
-    const ok = await email(mail, `Your sign-in code is ${code(mail, slot())}`, [`Your Imladris Archives sign-in code is ${code(mail, slot())}.`, '', 'It works for 10 minutes. If you didn\'t ask for it, you can ignore this email.']);
+    const ok = await email(mail, `Your sign-in code is ${code(mail, slot())}`, [`Your Imladris Archives sign-in code is **${code(mail, slot())}**.`, 'It works for 10 minutes. If you didn\'t ask for it, you can ignore this email.']);
     if (!ok) throw new Oops('email_failed', 502);
   }
   function verify(mail, given) {
